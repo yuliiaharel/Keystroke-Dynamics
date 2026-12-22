@@ -8,15 +8,15 @@ A party game that draws your typing rhythm as a signature, then dares your frien
 
 ## Play it
 
-1. Open the site on a computer and start a party. There's no sign-up.
-2. Type one sentence 5 times. The first is a warm-up.
+1. Open the site on a computer or a phone and start a party. There's no sign-up.
+2. Type one sentence 5 times, or on a phone, tap a short line 5 times on the page's own keyboard. The first is a warm-up.
 3. See your rhythm drawn as a ring, and hear it played back.
 4. Enter the room. Add friends on the same keyboard, or attack one of the three simulated typists.
 5. Try to type the line the way someone else does. The game says whether you passed as them, how close you came, and gives a one-line clue about what was off.
 
 You can also test your own signature, try to disguise it, and watch a replay attack beat a target with their own typical timing.
 
-The game needs a physical keyboard. On a phone you can look around and watch a replay, but not type. See the [roadmap](#roadmap).
+A room is for computers or for phones, set by the device that starts it, because a phone's signature and a keyboard's are never compared. Someone on the other kind of device can open the room's link and watch, but not play. On a phone, you can also try a new grip against your own signature. A computer with a touchscreen types by default and can switch to the on-screen keyboard.
 
 ## How it works
 
@@ -26,6 +26,8 @@ The browser records when each key goes down and up. From that, the server measur
 - **Flight:** the time from one key going down to the next.
 
 Your training lines become a profile: an average and a spread for each timing. A new line is scored by how far each of its timings sits from that average, measured in that timing's own spread. The average of those is the distance, and a distance under the player's limit passes as them. The method is called scaled Manhattan distance.
+
+On a phone, the server also measures where on each key your finger lands. Timing makes a **Rhythm** score and position makes a **Place** score, each worked out the same way, and the distance is the average of the two.
 
 The full method, with numbers and how to reproduce them, is in [`evaluation/results.md`](evaluation/results.md).
 
@@ -39,6 +41,7 @@ That number is not the game's accuracy:
 - The game uses its own provisional settings, tuned for a few training lines. Nobody has measured its accuracy.
 - Signatures can look alike, and a distinctive shape doesn't prove anyone is unique.
 - A replay of someone's typical timing passes as them. Rhythm can't be the only check on anything that matters.
+- Tapping on a phone hasn't been benchmarked at all. Its limits are provisional, from one small phone test, and a different grip or phone can change a signature.
 
 This is a game and a demo, not a security product.
 
@@ -105,16 +108,16 @@ npm run e2e    # Playwright, against a running app. See frontend/README.md
 
 ## Privacy and security
 
-**Sent to the server:** which key, whether it went down or up, and when, for the game's line only. The line is fixed, so the game never sees anything you'd type elsewhere.
+**Sent to the server:** which key, whether it went down or up, and when, for the game's line only. On a phone, also where on the key each finger landed, and the screen's width when you start or join a room. The line is fixed, and the phone game uses its own on-page keyboard, so the game never sees anything you'd type elsewhere.
 
-**Kept in memory:** each player's name and timing statistics, and the party's attempts. They go when you choose **Delete me** or **New party**, after 2 hours idle, or when the app restarts. Everyone in a party can see its names and signatures.
+**Kept in memory:** each player's name and timing statistics, on a phone also their average tap positions, and the party's attempts. They go when you choose **Delete me** or **New party**, after 2 hours idle, or when the app restarts. Everyone in a party can see its names and signatures, and on a phone, its tap maps.
 
-**Never stored or logged:** raw keystrokes and their timings. They're discarded after each request.
+**Never stored or logged:** raw keystrokes, taps, their timings, and where taps landed. They're discarded after each request.
 
 **Saved scores:** when the site has a scores database, as the live site does, a few numbers about every result are saved automatically. Nobody is asked, and a short note under the game says so. Each result stores:
 
 - the date, the line, the kind of attempt and target, the device type, and whether it passed
-- pace, distance, and the limit
+- pace, distance, and the limit, and for a phone, the Rhythm and Place scores and a rough screen size (one of four buckets, never the width)
 - random IDs that group a party's attempts
 - the scoring version, the version of that note's wording, and how much data the score used
 
@@ -138,6 +141,5 @@ It never stores names, keystrokes, timings, or IP addresses. **Delete me** and *
 ## Roadmap
 
 - **Shareable rooms:** start a room, share its link, and play live from separate computers. See [`docs/plans/active/ROOMS_PLAN.md`](docs/plans/active/ROOMS_PLAN.md).
-- **Mobile:** the full game on a phone, with an on-page keyboard that also scores where your thumbs land. See [`docs/plans/active/MOBILE_PLAN.md`](docs/plans/active/MOBILE_PLAN.md).
 
 Smaller open items are in [`TODO.md`](TODO.md).
