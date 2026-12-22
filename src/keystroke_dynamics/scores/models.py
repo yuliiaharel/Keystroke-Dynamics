@@ -9,7 +9,8 @@ only INSERT and DELETE rows here, nothing else.
 The column set is exhaustive and intentionally not open to
 extension -- see tests/scores/test_models.py's test that fails if a
 column outside docs/plans/done/PARTY_LAUNCH_PLAN.md's own list (plus
-same_keyboard, from docs/plans/active/ROOMS_PLAN.md) is added. In
+same_keyboard, from docs/plans/active/ROOMS_PLAN.md, and screen_size,
+from docs/plans/active/MOBILE_PLAN.md) is added. In
 particular, there is no name, IP address, user agent, key timing, key
 identity, or profile-statistics column, and party_id/typist_id/
 target_id are random ids created only for this table (game/store.py's
@@ -34,12 +35,15 @@ class ScoreAttempt(Base):
     __tablename__ = "score_attempts"
     __table_args__ = (
         CheckConstraint("device_type IN ('keyboard', 'touch')", name="ck_device_type"),
-        CheckConstraint("line_id IN ('word', 'sentence', 'long')", name="ck_line_id"),
-        CheckConstraint("mode IN ('attack', 'self', 'disguise', 'replay')", name="ck_mode"),
+        CheckConstraint("line_id IN ('word', 'sentence', 'long', 'touch')", name="ck_line_id"),
+        CheckConstraint("mode IN ('attack', 'self', 'disguise', 'replay', 'grip')", name="ck_mode"),
         CheckConstraint(
             "target_kind IN ('player', 'simulated', 'permanent')", name="ck_target_kind"
         ),
         CheckConstraint("outcome IN ('pass', 'fail', 'unusable')", name="ck_outcome"),
+        CheckConstraint(
+            "screen_size IN ('small', 'medium', 'large', 'xlarge')", name="ck_screen_size"
+        ),
     )
 
     id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
@@ -67,10 +71,10 @@ class ScoreAttempt(Base):
     training_lines: Mapped[int] = mapped_column(Integer)
     compared_features: Mapped[int] = mapped_column(Integer)
     #: Nullable exactly when the attempt was unusable (INSUFFICIENT_DATA
-    #: -- too messy to score at all). rhythm and total currently hold
-    #: the same value (this game has no touch-position dimension to
-    #: combine rhythm with -- see game/judge.py's _clue() docstring);
-    #: place stays null until the touch version exists.
+    #: -- too messy to score at all). A keyboard row's rhythm and
+    #: total hold the same value and its place is null. A touch row's
+    #: rhythm is its timing-only score, place its tap-position-only
+    #: score, and total the distance over both.
     rhythm: Mapped[float | None] = mapped_column(Float)
     place: Mapped[float | None] = mapped_column(Float)
     total: Mapped[float | None] = mapped_column(Float)
@@ -86,3 +90,10 @@ class ScoreAttempt(Base):
     #: for rows from before rooms, for bot and permanent targets, and
     #: for replays.
     same_keyboard: Mapped[bool | None] = mapped_column(Boolean)
+    #: Roughly how wide the typist's screen was, as one of four
+    #: buckets by viewport width (game/screen.py) -- never the width
+    #: itself. Touch rows only (docs/plans/active/MOBILE_PLAN.md
+    #: Phase 1 section 6), because key size can change where taps
+    #: land. Null for every keyboard row, for replays, and when the
+    #: browser didn't report a width.
+    screen_size: Mapped[str | None] = mapped_column(String)

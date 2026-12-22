@@ -64,6 +64,9 @@ def party_page(request: Request) -> HTMLResponse:
             "party_path": PARTY_PATH,
             "public_base_url": settings.public_base_url,
             "goatcounter_site_code": settings.goatcounter_site_code,
+            # Local development only: lets a mouse stand in for a
+            # finger on the touch game's on-page keyboard.
+            "debug": settings.debug,
         },
     )
     response.headers["Content-Security-Policy"] = csp_with_analytics(
@@ -84,6 +87,19 @@ def room_page(request: Request, code: str) -> HTMLResponse:
     link preview never carries anything about a room -- not even its
     code."""
     return party_page(request)
+
+
+if settings.debug:
+    # Local-only (docs/plans/active/MOBILE_PLAN.md Phase 0): a page for checking what a
+    # real phone's browser delivers for taps on the on-page keyboard.
+    # Never registered -- not just rejected -- outside debug mode, same
+    # as api/game.py's debug route. It has no backend: the page makes
+    # no requests, so no tap data reaches the server.
+    @router.get("/debug/touch-capture", response_class=HTMLResponse)
+    def touch_capture_page(request: Request) -> HTMLResponse:
+        response = templates.TemplateResponse(request, "touch_capture.html", {})
+        response.headers["Content-Security-Policy"] = _PARTY_CSP
+        return response
 
 
 if PARTY_PATH == "/":

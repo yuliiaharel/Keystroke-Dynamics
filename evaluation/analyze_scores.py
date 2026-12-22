@@ -30,6 +30,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from keystroke_dynamics.game.scoring import GAME_MAX_THRESHOLD, GAME_MIN_THRESHOLD
+from keystroke_dynamics.game.touch_scoring import TOUCH_MIN_THRESHOLD
 from keystroke_dynamics.scores.models import ScoreAttempt
 
 #: Any group (a limit's FAR/FRR, a device_type slice, a pace bucket,
@@ -81,8 +82,25 @@ class Row:
     #: time it was played.
     limit_value: float
     #: None for rows recorded before rooms existed, and wherever the
-    #: question doesn't apply (scores/models.py).
+    #: question doesn't apply (scores/models.py). For a touch row,
+    #: "keyboard" means the phone.
     same_keyboard: bool | None = None
+    #: The distance the limit was applied to. For a keyboard row it
+    #: is the same number as rhythm; for a touch row it is the mean
+    #: over rhythm and place features together.
+    total: float | None = None
+
+    @property
+    def score(self) -> float | None:
+        """What this attempt was judged on: total for a touch row,
+        rhythm for a keyboard row (where the two are the same number
+        by construction, and rhythm is what this script has always
+        read). A stored touch row has both or neither; the fallback
+        to rhythm only matters for a Row built by hand without a
+        total."""
+        if self.device_type == "touch" and self.total is not None:
+            return self.total
+        return self.rhythm
 
 
 def _row_from_orm(r: ScoreAttempt) -> Row:
@@ -101,6 +119,7 @@ def _row_from_orm(r: ScoreAttempt) -> Row:
         target_id=r.target_id,
         limit_value=r.limit_value,
         same_keyboard=r.same_keyboard,
+        total=r.total,
     )
 
 
@@ -115,6 +134,67 @@ def fetch_rows(connection_string: str) -> list[Row]:
 
 def distinct_scoring_versions(rows: list[Row]) -> list[str]:
     return sorted({r.scoring_version for r in rows})
+
+
+#: Sets of scoring versions under which a keyboard row is scored and
+#: given its limit in exactly the same way, so their keyboard rows are
+#: reported together. Explicit on purpose: a version joins a set only
+#: when someone has checked that nothing about keyboard scoring
+#: changed with it.
+#:
+#: ("2", "3"): version 3 added touch rooms and left keyboard scoring
+#: untouched (game/scoring.py's SCORING_VERSION note;
+#: tests/game/test_keyboard_golden.py holds it to that).
+#:
+#: Touch rows have no equivalent versions: they start at "3".
+EQUIVALENT_KEYBOARD_VERSIONS: list[tuple[str, ...]] = [("2", "3")]
+
+
+@dataclass(frozen=True)
+class ReportGroup:
+    """Rows that are reported as one population: one device type, and
+    one scoring version or one set of equivalent versions."""
+
+    device_type: str
+    #: The versions actually present among `rows`, sorted.
+    versions: tuple[str, ...]
+    rows: list[Row]
+
+    @property
+    def label(self) -> str:
+        noun = "scoring_version" if len(self.versions) == 1 else "scoring_versions"
+        return f"device_type {self.device_type}, {noun} {' + '.join(self.versions)}"
+
+
+def _version_set(device_type: str, scoring_version: str) -> tuple[str, ...]:
+    if device_type == "keyboard":
+        for versions in EQUIVALENT_KEYBOARD_VERSIONS:
+            if scoring_version in versions:
+                return versions
+    return (scoring_version,)
+
+
+def report_groups(rows: list[Row]) -> list[ReportGroup]:
+    """Splits rows by device_type, then by scoring version -- with
+    keyboard rows at equivalent versions (EQUIVALENT_KEYBOARD_VERSIONS)
+    kept together. Touch and keyboard rows are never in one group:
+    their scores and limits aren't comparable."""
+    grouped: dict[tuple[str, tuple[str, ...]], list[Row]] = defaultdict(list)
+    for r in rows:
+        grouped[(r.device_type, _version_set(r.device_type, r.scoring_version))].append(r)
+    return [
+        ReportGroup(
+            device_type=device_type,
+            versions=tuple(sorted({r.scoring_version for r in group})),
+            rows=group,
+        )
+        for (device_type, _), group in sorted(grouped.items())
+    ]
+
+
+def lower_clamp_for(device_type: str) -> float:
+    """The lowest limit a player of this device type can be given."""
+    return TOUCH_MIN_THRESHOLD if device_type == "touch" else GAME_MIN_THRESHOLD
 
 
 def pace_bucket(pace: float | None) -> str:
@@ -160,20 +240,22 @@ def false_reject_and_accept_rates(
     """Re-derives, at a hypothetical limit (never the limit actually
     in effect when the row was recorded -- see
     pass_rates_at_own_limit for that), what each self/attack row's
-    outcome would have been: rhythm <= limit. disguise/replay rows
-    measure a different question (fooling your own detector; a
-    recording) and are left out of FAR/FRR.
+    outcome would have been: score <= limit (Row.score: a touch row's
+    total, a keyboard row's rhythm). disguise/replay rows measure a
+    different question (fooling your own detector; a recording) and
+    are left out of FAR/FRR, as are touch grip tests (your own line,
+    held differently on purpose).
 
     hidden: if given, a HiddenGroup is appended for each of the two
     modes that has attempts but fewer than MIN_GROUP_SIZE of them. A
     mode with no attempts at all isn't hidden -- there is nothing to
     hide -- and adds nothing.
     """
-    # rhythm_values pairs each usable row with its rhythm already
+    # rhythm_values pairs each usable row with its score already
     # narrowed to float (not float | None) -- mypy can't carry that
-    # narrowing through a plain `r.rhythm is not None` filter alone
+    # narrowing through a plain `r.score is not None` filter alone
     # once self_rows/attack_rows are built from a second comprehension.
-    rhythm_values = [(r, r.rhythm) for r in rows if r.rhythm is not None]
+    rhythm_values = [(r, score) for r in rows if (score := r.score) is not None]
     self_rows = [(r, v) for r, v in rhythm_values if r.mode == "self"]
     attack_rows = [(r, v) for r, v in rhythm_values if r.mode == "attack"]
 
@@ -245,7 +327,8 @@ LIMIT_BUCKET_EDGES = [2.0, 2.5, 3.0]
 
 #: The upper clamp limits were calibrated under, for each
 #: scoring_version that didn't use today's GAME_MAX_THRESHOLD. The
-#: lower clamp has never changed.
+#: lower clamp has never changed for a device type, but differs
+#: between them (lower_clamp_for).
 UPPER_CLAMP_BY_VERSION = {"1": 3.5}
 
 
@@ -253,29 +336,33 @@ def upper_clamp_for(scoring_version: str) -> float:
     return UPPER_CLAMP_BY_VERSION.get(scoring_version, GAME_MAX_THRESHOLD)
 
 
-def _bucket_bounds(upper_clamp: float) -> list[float]:
-    inner = [e for e in LIMIT_BUCKET_EDGES if GAME_MIN_THRESHOLD < e < upper_clamp]
-    return [GAME_MIN_THRESHOLD, *inner, upper_clamp]
+def _bucket_bounds(upper_clamp: float, lower_clamp: float) -> list[float]:
+    inner = [e for e in LIMIT_BUCKET_EDGES if lower_clamp < e < upper_clamp]
+    return [lower_clamp, *inner, upper_clamp]
 
 
-def limit_bucket(limit_value: float, upper_clamp: float) -> str:
-    if limit_value <= GAME_MIN_THRESHOLD + _CLAMP_TOLERANCE:
-        return f"at {GAME_MIN_THRESHOLD} (lower clamp)"
+def limit_bucket(
+    limit_value: float, upper_clamp: float, lower_clamp: float = GAME_MIN_THRESHOLD
+) -> str:
+    """lower_clamp defaults to the keyboard game's; pass
+    lower_clamp_for("touch") for touch limits."""
+    if limit_value <= lower_clamp + _CLAMP_TOLERANCE:
+        return f"at {lower_clamp} (lower clamp)"
     if limit_value >= upper_clamp - _CLAMP_TOLERANCE:
         return f"at {upper_clamp} (upper clamp)"
-    bounds = _bucket_bounds(upper_clamp)
+    bounds = _bucket_bounds(upper_clamp, lower_clamp)
     for lower, upper in zip(bounds, bounds[1:], strict=False):
         if limit_value < upper:
             return f"{lower} to under {upper}"
     raise AssertionError("unreachable: limit_value is under upper_clamp")
 
 
-def limit_bucket_labels(upper_clamp: float) -> list[str]:
+def limit_bucket_labels(upper_clamp: float, lower_clamp: float = GAME_MIN_THRESHOLD) -> list[str]:
     """Every bucket limit_bucket can return, lowest first."""
-    bounds = _bucket_bounds(upper_clamp)
+    bounds = _bucket_bounds(upper_clamp, lower_clamp)
     middle = [f"{a} to under {b}" for a, b in zip(bounds, bounds[1:], strict=False)]
     return [
-        f"at {GAME_MIN_THRESHOLD} (lower clamp)",
+        f"at {lower_clamp} (lower clamp)",
         *middle,
         f"at {upper_clamp} (upper clamp)",
     ]
@@ -302,14 +389,16 @@ def limit_distributions(
     hidden: list[HiddenGroup] | None = None,
     *,
     upper_clamp: float = GAME_MAX_THRESHOLD,
+    lower_clamp: float = GAME_MIN_THRESHOLD,
 ) -> list[LimitDistribution]:
     """The limits actually in effect (each row's own limit_value),
     one distribution per target_kind: real players' limits come from
     their own enrollment, bots' and the permanent target's from fixed
     data, so they aren't one population. A target_kind with fewer than
     MIN_GROUP_SIZE attempts is hidden (and reported through `hidden`,
-    if given). rows should share one scoring_version, and upper_clamp
-    be that version's (upper_clamp_for)."""
+    if given). rows should be one ReportGroup's: one device type,
+    whose lower clamp is lower_clamp (lower_clamp_for), and versions
+    that share upper_clamp (upper_clamp_for)."""
     by_kind: dict[str, list[Row]] = defaultdict(list)
     for r in rows:
         by_kind[r.target_kind].append(r)
@@ -321,7 +410,7 @@ def limit_distributions(
                 hidden.append(HiddenGroup(f"target_kind={kind}", len(group)))
             continue
         limits = [limit for _, limit in sorted({(r.target_id, r.limit_value) for r in group})]
-        counts = Counter(limit_bucket(v, upper_clamp) for v in limits)
+        counts = Counter(limit_bucket(v, upper_clamp, lower_clamp) for v in limits)
         out.append(
             LimitDistribution(
                 target_kind=kind,
@@ -330,7 +419,9 @@ def limit_distributions(
                 minimum=min(limits),
                 median=statistics.median(limits),
                 maximum=max(limits),
-                buckets={label: counts[label] for label in limit_bucket_labels(upper_clamp)},
+                buckets={
+                    label: counts[label] for label in limit_bucket_labels(upper_clamp, lower_clamp)
+                },
             )
         )
     return out
@@ -339,7 +430,7 @@ def limit_distributions(
 @dataclass(frozen=True)
 class OwnLimitRate:
     mode: str
-    #: Scorable attempts only (rhythm is not None).
+    #: Scorable attempts only (score is not None).
     n: int
     at_or_under: int
     rate: float
@@ -350,18 +441,18 @@ def pass_rates_at_own_limit(
 ) -> list[OwnLimitRate]:
     """What actually happened, as opposed to
     false_reject_and_accept_rates' hypothetical limits: per mode, the
-    share of scorable attempts whose rhythm was at or under the limit
-    in effect for that attempt (its own limit_value). For "attack"
-    that share is the observed false acceptance; for "self" it is one
-    minus the observed false rejection. "disguise" and "replay" are
-    listed too, but ask a different question (see
+    share of scorable attempts whose score (Row.score) was at or under
+    the limit in effect for that attempt (its own limit_value). For
+    "attack" that share is the observed false acceptance; for "self"
+    it is one minus the observed false rejection. "disguise", "grip",
+    and "replay" are listed too, but ask a different question (see
     false_reject_and_accept_rates). A mode with fewer than
     MIN_GROUP_SIZE scorable attempts is hidden (and reported through
     `hidden`, if given)."""
     by_mode: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for r in rows:
-        if r.rhythm is not None:
-            by_mode[r.mode].append((r.rhythm, r.limit_value))
+        if (score := r.score) is not None:
+            by_mode[r.mode].append((score, r.limit_value))
 
     out = []
     for mode, pairs in sorted(by_mode.items()):
@@ -375,11 +466,11 @@ def pass_rates_at_own_limit(
 
 
 def rhythm_vs_place(rows: list[Row]) -> dict[str, dict[str, float] | None]:
-    """Basic descriptive stats for each, independently -- not a
-    correlation (there's no row today with both a meaningful rhythm
-    and a meaningful place to correlate; place stays null until the
-    touch version exists -- see game/judge.py's _clue() docstring).
-    None for a dimension with fewer than MIN_GROUP_SIZE values."""
+    """Basic descriptive stats for each, independently and across
+    every row -- not a correlation. Only touch rows have a place, so
+    this mixes device types on the rhythm side; rhythm_and_place_by_group
+    is the like-for-like comparison. None for a dimension with fewer
+    than MIN_GROUP_SIZE values."""
 
     def stats(values: list[float]) -> dict[str, float] | None:
         if len(values) < MIN_GROUP_SIZE:
@@ -395,6 +486,70 @@ def rhythm_vs_place(rows: list[Row]) -> dict[str, dict[str, float] | None]:
     rhythms = [r.rhythm for r in rows if r.rhythm is not None]
     places = [r.place for r in rows if r.place is not None]
     return {"rhythm": stats(rhythms), "place": stats(places)}
+
+
+@dataclass(frozen=True)
+class ScoreSummary:
+    device_type: str
+    mode: str
+    #: keyboard_label(same_keyboard): "same", "different", or "not
+    #: recorded". For a touch row the keyboard is the phone.
+    keyboard: str
+    dimension: str  # "rhythm" or "place"
+    n: int
+    mean: float
+    median: float
+
+
+def rhythm_and_place_by_group(
+    rows: list[Row], hidden: list[HiddenGroup] | None = None
+) -> list[ScoreSummary]:
+    """Rhythm and Place, split by device_type and then by whether the
+    typist was on the target's own keyboard or phone
+    (docs/plans/active/MOBILE_PLAN.md Phase 1 section 6), within each
+    mode -- without the mode, "same" would put a player's own
+    self-tests and other people's same-phone attacks in one group.
+
+    A group's dimension with fewer than MIN_GROUP_SIZE values is
+    hidden (and reported through `hidden`, if given). A dimension with
+    no values at all -- every keyboard group's place -- isn't hidden:
+    there is nothing to hide.
+    """
+    groups: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+    for r in rows:
+        groups[(r.device_type, r.mode, keyboard_label(r.same_keyboard))].append(r)
+
+    out = []
+    for (device_type, mode, keyboard), group in sorted(groups.items()):
+        dimensions = {
+            "rhythm": sorted(r.rhythm for r in group if r.rhythm is not None),
+            "place": sorted(r.place for r in group if r.place is not None),
+        }
+        for dimension, values in dimensions.items():
+            if not values:
+                continue
+            if len(values) < MIN_GROUP_SIZE:
+                if hidden is not None:
+                    hidden.append(
+                        HiddenGroup(
+                            f"device_type={device_type}, mode={mode}, "
+                            f"keyboard={keyboard}, {dimension}",
+                            len(values),
+                        )
+                    )
+                continue
+            out.append(
+                ScoreSummary(
+                    device_type=device_type,
+                    mode=mode,
+                    keyboard=keyboard,
+                    dimension=dimension,
+                    n=len(values),
+                    mean=sum(values) / len(values),
+                    median=statistics.median(values),
+                )
+            )
+    return out
 
 
 @dataclass(frozen=True)
@@ -461,14 +616,22 @@ def _print_table(
 
 
 def analyze(rows: list[Row]) -> None:
-    for version in distinct_scoring_versions(rows):
-        version_rows = [r for r in rows if r.scoring_version == version]
-        header = f"scoring_version {version} -- {len(version_rows)} attempt(s)"
+    for group in report_groups(rows):
+        version_rows = group.rows
+        header = f"{group.label} -- {len(version_rows)} attempt(s)"
         print(f"\n{'=' * 60}\n{header}\n{'=' * 60}")
+
+        # Equivalent versions were calibrated under the same clamps,
+        # or they wouldn't be equivalent.
+        upper_clamps = {upper_clamp_for(v) for v in group.versions}
+        assert len(upper_clamps) == 1, f"{group.label} mixes upper clamps {upper_clamps}"
 
         hidden: list[HiddenGroup] = []
         distributions = limit_distributions(
-            version_rows, hidden, upper_clamp=upper_clamp_for(version)
+            version_rows,
+            hidden,
+            upper_clamp=upper_clamps.pop(),
+            lower_clamp=lower_clamp_for(group.device_type),
         )
         _print_table(
             "Limits actually given (each attempt's own limit_value, counted once per target)",
@@ -499,7 +662,7 @@ def analyze(rows: list[Row]) -> None:
 
         hidden = []
         _print_table(
-            "Real pass rate: rhythm at or under the attempt's own limit_value "
+            "Real pass rate: score at or under the attempt's own limit_value "
             "(attack = observed false acceptance; self = 1 - observed false rejection)",
             ["mode", "n", "at or under own limit", "rate"],
             [
@@ -518,20 +681,6 @@ def analyze(rows: list[Row]) -> None:
             "False rejection / false acceptance across hypothetical limits",
             ["limit", "kind", "n", "rate"],
             rate_table,
-            hidden,
-        )
-
-        hidden = []
-        device_table: list[list[str]] = []
-        for limit in CANDIDATE_LIMITS:
-            for rr in rates_by_group(
-                version_rows, limit, lambda r: r.device_type, "device_type", hidden
-            ):
-                device_table.append([rr.label, rr.kind, str(rr.n), f"{rr.rate:.3f}"])
-        _print_table(
-            "False rejection / false acceptance by device_type",
-            ["group, limit", "kind", "n", "rate"],
-            device_table,
             hidden,
         )
 
@@ -556,7 +705,7 @@ def analyze(rows: list[Row]) -> None:
             for rr in attack_rates_by_keyboard(version_rows, limit, hidden):
                 keyboard_table.append([rr.label, rr.kind, str(rr.n), f"{rr.rate:.3f}"])
         _print_table(
-            "False acceptance of attacks on players, same keyboard vs different",
+            "False acceptance of attacks on players, same keyboard (or phone) vs different",
             ["group, limit", "kind", "n", "rate"],
             keyboard_table,
             hidden,
@@ -581,6 +730,25 @@ def analyze(rows: list[Row]) -> None:
                 for dim, s in rvp.items()
                 if s is None and rvp_counts[dim] > 0
             ],
+        )
+
+        hidden = []
+        _print_table(
+            "Rhythm and Place by mode, and same keyboard (or phone) vs different",
+            ["device_type", "mode", "keyboard", "dimension", "n", "mean", "median"],
+            [
+                [
+                    s.device_type,
+                    s.mode,
+                    s.keyboard,
+                    s.dimension,
+                    str(s.n),
+                    f"{s.mean:.3f}",
+                    f"{s.median:.3f}",
+                ]
+                for s in rhythm_and_place_by_group(version_rows, hidden)
+            ],
+            hidden,
         )
 
         counts = attempts_per_player_and_party(version_rows)
