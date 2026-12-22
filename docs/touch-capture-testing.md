@@ -11,11 +11,19 @@ From the repository root, on your computer:
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..
-DEBUG=true ENABLE_ACCOUNTS=false uv run uvicorn keystroke_dynamics.main:app --host 0.0.0.0 --port 8000
+ALLOWED_ORIGIN=http://$(ipconfig getifaddr en0):8000 \
+  DEBUG=true ENABLE_ACCOUNTS=false uv run uvicorn keystroke_dynamics.main:app --host 0.0.0.0 --port 8000
 ```
 
 `docker compose up` won't work for this, because it publishes the port on
 `127.0.0.1` only.
+
+`ALLOWED_ORIGIN` must be the address the phone opens. The server refuses any
+change from another address, so without it the game shows "Couldn't start a
+room right now" on the phone. Open the game at that same address on the
+computer too: `127.0.0.1` is refused the same way. If the computer's address
+changes, restart the server. The capture page below sends nothing, so it works
+either way; the game itself, at `http://<that address>:8000/`, needs it.
 
 Then, with the phone on the same Wi-Fi:
 
